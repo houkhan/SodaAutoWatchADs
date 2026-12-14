@@ -2,6 +2,9 @@
 
 SodaWatch（仓库名 SodaAutoWatchADs）是一个运行在 Android 手机上的辅助工具：通过无障碍服务读取汽水音乐界面，并结合本地中文 OCR 识别广告页面，自动完成观看广告、领取奖励、继续观看等操作，支持指定轮数或无限循环。所有画面识别都在手机本地完成，应用未声明网络权限，与汽水音乐官方无关联。
 
+- 原仓库地址：<https://github.com/dlnm88888888/SodaWatch>
+- 当前仓库地址：<https://github.com/houkhan/SodaAutoWatchADs>
+
 ## 功能特性
 
 - **双通道识别**：同时读取无障碍控件树和截图 OCR（Google ML Kit 中文文字识别），提高按钮和弹窗识别成功率。
