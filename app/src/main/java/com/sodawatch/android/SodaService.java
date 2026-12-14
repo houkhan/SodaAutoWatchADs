@@ -13,9 +13,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Toast;
 
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
@@ -41,6 +43,7 @@ public final class SodaService extends AccessibilityService {
     private static final long AFTER_CLICK = 1_400L;
     private static final long IDLE_TIMEOUT = 78_000L;
     private static final long SCREEN_WAKE_TIMEOUT = 12 * 60_000L;
+    private static final long EXIT_DELAY = 1_000L;
     private static final int NO_TASK = -1;
     private static final int TRACE_LIMIT = 32;
     private static final int NODE_SCAN_LIMIT = 1_200;
@@ -66,10 +69,12 @@ public final class SodaService extends AccessibilityService {
     private final MusicWindow musicWindow = new MusicWindow(this);
     private DiagnosticLog diagnostic;
     private WindowWait windowWait;
+    private RewardPopupFallback fallback;
     private String lastTraceEvent;
     private Signal lastLoggedSignal;
     private String lastWindowDescription;
     private String lastDecision;
+    private long lastFallbackProgressLog;
     private AdFlow session;
     private PowerManager.WakeLock screenWakeLock;
     private long nextScreenWakeRenewal;
@@ -115,6 +120,7 @@ public final class SodaService extends AccessibilityService {
         session = new AdFlow(target);
         startedAt = lastProgress = SystemClock.elapsedRealtime();
         windowWait = new WindowWait(startedAt);
+        fallback = new RewardPopupFallback();
         musicWindow.reset();
         reachedMusic = screenshotBlocked = false;
         displayCaptureWindow = -1;
@@ -125,6 +131,7 @@ public final class SodaService extends AccessibilityService {
         lastLoggedSignal = null;
         lastWindowDescription = null;
         lastDecision = null;
+        lastFallbackProgressLog = 0;
         diagnostic.reset(startedAt, "汽水领时长 / Android API " + Build.VERSION.SDK_INT
                 + "\n坐标为屏幕像素。AX=无障碍控件，OCR=截图上识别到的文字。只记录最新一次运行。");
         logEvent("开始任务，" + (target == AdFlow.UNLIMITED ? "不限轮数" : "目标 " + target + " 轮"));
@@ -143,6 +150,18 @@ public final class SodaService extends AccessibilityService {
         handler.removeCallbacks(tick);
         previousWindow = null;
         previousReading = null;
+    }
+
+    private void abandonTask(String event) {
+        String message = "广告已播放完毕，但未检测到奖励弹窗";
+        logEvent(event);
+        stop(message);
+        Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
+        stopSelf();
+        handler.postDelayed(() -> {
+            android.os.Process.killProcess(android.os.Process.myPid());
+            System.exit(0);
+        }, EXIT_DELAY);
     }
 
     @SuppressWarnings("deprecation")
@@ -174,6 +193,7 @@ public final class SodaService extends AccessibilityService {
     private void logEvent(String event) {
         if (event.equals(lastTraceEvent)) return;
         lastTraceEvent = event;
+        Log.i("SodaWatch", event);
         while (trace.size() >= TRACE_LIMIT) trace.removeFirst();
         long now = SystemClock.elapsedRealtime();
         long seconds = (now - startedAt) / 1_000L;
@@ -218,7 +238,7 @@ public final class SodaService extends AccessibilityService {
         }
         if (!reachedMusic) logEvent("已进入汽水音乐");
         reachedMusic = true;
-        if (now - lastProgress >= IDLE_TIMEOUT) {
+        if (!fallback.active() && now - lastProgress >= IDLE_TIMEOUT) {
             stop(screenshotBlocked ? "当前页面限制截图，且没有可识别的按钮" : "长时间未识别到下一步，请检查汽水音乐页面");
             return;
         }
@@ -512,6 +532,62 @@ public final class SodaService extends AccessibilityService {
         logReading(reading);
         long previousCount = current.completed();
         long now = SystemClock.elapsedRealtime();
+        RewardPopupFallback.Result fallbackResult = fallback.observe(now, current.phase(), reading.signal());
+        if (fallbackResult.startedWaiting()) {
+            lastFallbackProgressLog = now;
+            if (fallbackResult.startedComplete()) {
+                if (reading.click() == null) logEvent("检测到「领取成功」，但没有可点击区域");
+                long seconds = RewardPopupFallback.COMPLETE_RETRY_DELAY / 1_000L;
+                logEvent("检测到「领取成功」，尝试点击并等待奖励弹窗（" + seconds + " 秒未出现将发送返回键，最多 "
+                        + RewardPopupFallback.COMPLETE_MAX_BACK_ATTEMPTS + " 次）");
+            } else {
+                long waitSeconds = RewardPopupFallback.POPUP_WAIT_TIMEOUT / 1_000L;
+                String event = current.phase() == AdFlow.Phase.WATCHING
+                        ? "检测到广告播放完毕，等待奖励弹窗" : "等待奖励弹窗出现";
+                logEvent(event + "（最多等待 " + waitSeconds + " 秒）");
+            }
+        } else if (fallbackResult.endedWaiting()) {
+            lastProgress = now;
+            String flow = fallbackResult.completeRetry() ? "领取成功流程" : "等待奖励弹窗";
+            String reason;
+            if (!reading.button().isEmpty()) {
+                reason = "识别到「" + reading.button() + "」";
+            } else if (reading.signal() == Signal.TIMER) {
+                reason = "广告倒计时已恢复";
+            } else if (current.phase() == AdFlow.Phase.READY) {
+                reason = "本轮任务已完成";
+            } else {
+                reason = "界面已恢复可操作状态";
+            }
+            logEvent(flow + "结束：" + reason
+                    + (fallbackResult.endedAfterBack() ? "（发送返回键后）" : ""));
+        }
+        if (fallbackResult.outcome() == RewardPopupFallback.Outcome.ABORT) {
+            String detail = fallbackResult.completeRetry()
+                    ? "领取成功流程失败：已发送返回键 " + fallbackResult.backAttempt() + " 次仍未检测到奖励弹窗，停止服务并退出"
+                    : "发送返回键后仍未检测到奖励弹窗，停止服务并退出";
+            abandonTask(detail);
+            return;
+        }
+        if (fallbackResult.outcome() == RewardPopupFallback.Outcome.SEND_BACK) {
+            boolean sent = performGlobalAction(GLOBAL_ACTION_BACK);
+            lastProgress = now;
+            if (fallbackResult.completeRetry()) {
+                long seconds = RewardPopupFallback.COMPLETE_RETRY_DELAY / 1_000L;
+                String action = sent ? "已发送返回键" : "返回键发送失败";
+                logEvent("领取成功后等待奖励弹窗 " + seconds + " 秒仍未出现，" + action
+                        + "（第 " + fallbackResult.backAttempt() + "/"
+                        + RewardPopupFallback.COMPLETE_MAX_BACK_ATTEMPTS + " 次），继续观察");
+            } else {
+                long waitSeconds = RewardPopupFallback.POPUP_WAIT_TIMEOUT / 1_000L;
+                logEvent(sent ? "等待奖励弹窗超过 " + waitSeconds + " 秒，已发送返回键，继续观察"
+                        : "等待奖励弹窗超过 " + waitSeconds + " 秒，返回键发送失败，继续观察");
+            }
+            lastFallbackProgressLog = now;
+        } else if (fallback.active() && now - lastFallbackProgressLog >= 3_000L) {
+            lastFallbackProgressLog = now;
+            logEvent("兜底等待中：" + fallback.describe(now));
+        }
         Action action = current.observe(reading.signal(), now);
         String decision = "流程 phase=" + current.phase() + " signal=" + reading.signal() + " action=" + action;
         if (!decision.equals(lastDecision)) {
